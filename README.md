@@ -1,73 +1,57 @@
 # TrustPlane Auth SDK for TypeScript
 
-Preview TypeScript caller SDK for TrustPlane Auth request signing.
+Node.js caller SDK for TrustPlane Auth.
 
-This package provides caller-side helpers for:
+The source API supports CLI-compatible Ed25519 keys and passports, `transcript-v1` signing, active Control key-grant profiles, arbitrary HTTP methods, TA-G1 public auto-enrollment, and broker IPC v1. Published packages can lag source changes; use a local checkout or packed tarball for unreleased APIs.
 
-- building `transcript-v1` request material
-- computing body SHA-256 values
-- parsing passport claims needed by signing
-- raw local Ed25519 software signing
-- returning adapter-ready TrustPlane Auth headers
-
-It does not include a verifier, broker, adapter, policy engine, SPIFFE issuer, deployment code, enrollment flow, or TrustPlane Control API.
-
-## Install
-
-Do not install from npm yet. Until a release exists, test this repository through a local checkout or packed tarball smoke test.
-
-## Package Name
-
-The npm package candidate is `@trustplane/auth-sdk`.
-
-## Runtime Support
-
-This preview package is Node-only because signing uses `node:crypto`. It does not claim browser or edge-runtime support.
-
-## Minimal Transcript Example
+## Signed request from a key grant
 
 ```ts
 import {
-  bodySHA256,
-  buildRequest,
-  SoftwareKeyBinding,
-  type RequestInput
+  ProtectedClient,
+  ed25519PrivateKeyFromBase64URL,
+  parseSigningProfile
 } from "@trustplane/auth-sdk";
 
-const request: RequestInput = {
-  method: "POST",
-  scheme: "https",
-  authority: "orders.example",
-  path: "/v1/orders",
-  audience: "orders-api",
-  routeId: "orders.create",
-  contentEncoding: "identity",
-  body: `{"order_id":"ord_123","amount":"42.00"}`,
-  headers: [
-    { name: "Content-Type", value: "application/json" },
-    { name: "X-TrustPlane-Nonce", value: "nonce-v1-001" }
-  ],
-  headerAllowList: ["content-type", "x-trustplane-nonce"],
-  nonce: "nonce-v1-001",
-  passportJTI: "passport-v1-minimal-001",
-  issuedAtUnix: 1740000000,
-  keyBinding: SoftwareKeyBinding
-};
+const profile = parseSigningProfile(controlSigningProfileJSON);
+const privateKey = ed25519PrivateKeyFromBase64URL(privateKeyFileContents.trim());
+const client = new ProtectedClient({ profile, privateKey });
 
-const material = buildRequest(request);
+const response = await client.request(
+  profile.method,
+  "/orders/123?expand=items",
+  undefined,
+  { Accept: "application/json" }
+);
+```
 
-console.log({
-  bodySHA256: bodySHA256(request.body),
-  transcriptSHA256: material.transcriptSHA256
+Each request receives a fresh short-lived passport/JTI, nonce, canonical body/query/header digest, and proof. The client rejects a method or path outside the active profile, including sibling-prefix mistakes. Parameterized profiles require a concrete path (`/orders/123`, not `/orders/{id}`); encoded or ambiguous paths fail closed, query-only targets retain a literal profile path, and redirects are not followed with TrustPlane credentials.
+
+## Auto-enrollment
+
+```ts
+import { EnrollmentClient, jwtEnrollmentProof } from "@trustplane/auth-sdk";
+
+const result = await new EnrollmentClient().enroll({
+  controlURL: "https://control.example",
+  enrollmentPolicyRef: "enrpol_...",
+  provider: "kubernetes_service_account_oidc",
+  privateKey,
+  proofProvider: async (challenge) =>
+    jwtEnrollmentProof(await obtainAudienceBoundToken(challenge.expected_audience ?? ""))
 });
 ```
 
-`signRequest` reads passport-bound fields from the passport and fails if caller-supplied consistency checks conflict. It does not infer or repair `aud`, `jti`, `iat`, `cnf.kid`, `cnf.key_binding`, or `cnf.public_key_b64url` from caller request inputs.
+The SDK validates Control's immutable source revision, Azure proof mode when applicable, and required encoding before invoking the proof callback. Helpers also build AWS IID and Azure IMDS attested-document proof values. The safe result never contains proof, key, nonce, signature, or poll capability material. Enrollment requires HTTPS.
 
-## Conformance Posture
+Provider credential acquisition stays in the application callback so it can use the host's projected token, CI, SPIFFE, or cloud metadata client. The SDK owns the complete Control protocol. Once a submission is accepted, a polling deadline returns a safe `pending` result with the request ID instead of resubmitting the proof.
 
-`testdata/conformance/v1` contains public-safe contract vectors copied from the TrustPlane Auth reference. Tests assert exact canonical transcript lines, transcript SHA-256 values, and body SHA-256 values.
+## Broker mode
 
-## Security Rule
+`buildBrokerRequest`, `BrokerClient.issue`, and `brokerHeaders` provide the caller side of broker IPC v1 over a Unix socket. This package does not include the broker runtime.
 
-This SDK signs only the verifier-rebuilt request transcript. Raw local signing is software-only and requires an Ed25519 private key whose public key exactly matches the passport `cnf.public_key_b64url` claim.
+## Runtime and scope
+
+The package is Node-only because it uses `node:crypto` and Unix sockets. It does not embed a verifier, adapter, policy engine, SPIFFE issuer, deployment logic, Control administrative API, or CLI-only bundle/local-demo commands.
+
+Raw local signing is software-only. Stronger signer classes must be fulfilled by an appropriate broker or signer; they are never simulated with an exportable key.
