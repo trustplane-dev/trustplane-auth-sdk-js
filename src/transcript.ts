@@ -190,7 +190,7 @@ function canonicalLinesFor(transcript: TranscriptV1): string[] {
   ];
 }
 
-function normalizeQueryRFC3986SortKeysValues(raw: string): string {
+export function normalizeQueryRFC3986SortKeysValues(raw: string): string {
   if (raw === "") {
     return "";
   }
@@ -328,6 +328,6 @@ export function bodySHA256(body: Uint8Array | string | undefined = new Uint8Arra
   return sha256Hex(body);
 }
 
-function sha256Hex(value: Uint8Array | string): string {
+export function sha256Hex(value: Uint8Array | string): string {
   return createHash("sha256").update(value).digest("hex");
 }
