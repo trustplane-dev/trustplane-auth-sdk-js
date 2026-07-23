@@ -1,6 +1,6 @@
 {
   "name": "@trustplane/auth-sdk",
-  "version": "0.1.0-rc.1",
+  "version": "0.2.2",
   "description": "TypeScript caller SDK for TrustPlane Auth request signing.",
   "type": "module",
   "license": "Apache-2.0",
