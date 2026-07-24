@@ -4,7 +4,10 @@ import { rawEd25519PublicKey } from "./passport.js";
 export const EnrollmentChallengePath = "/v1/public/enrollment/challenges";
 export const EnrollmentSubmissionPath = "/v1/public/enrollment/submissions";
 export const EnrollmentStatusPath = "/v1/public/enrollment/status/";
+export const EnrollmentRotationChallengePath = "/v1/public/enrollment/rotation/challenges";
+export const EnrollmentRotationSubmissionPath = "/v1/public/enrollment/rotation/submissions";
 export const EnrollmentPoPDomain = "trustplane-enrollment-pop-v1";
+export const EnrollmentKeyRotationTranscriptVersion = "trustplane-enrollment-key-rotation-v1";
 
 export interface EnrollmentChallenge {
   challenge_id: string;
@@ -24,6 +27,17 @@ export interface EnrollmentProof {
   value: unknown;
 }
 
+export interface EnrollmentKeyRotationChallenge extends EnrollmentChallenge {
+  old_key_id: string;
+  old_key_fingerprint_sha256: string;
+  target_distribution_target_id: string;
+  transcript_version: string;
+  issued_at: string;
+  client_id: string;
+  auth_fleet_id: string;
+  auth_site_id: string;
+}
+
 export type EnrollmentProofProvider = (challenge: EnrollmentChallenge) => EnrollmentProof | Promise<EnrollmentProof>;
 
 export interface EnrollmentOptions {
@@ -31,6 +45,24 @@ export interface EnrollmentOptions {
   enrollmentPolicyRef: string;
   provider: string;
   privateKey: KeyObject;
+  proofProvider: EnrollmentProofProvider;
+  waitForActivation?: boolean;
+  noWaitForActivation?: boolean;
+  pollIntervalMs?: number;
+  timeoutMs?: number;
+  submitAttempts?: number;
+  clientMetadata?: Record<string, unknown>;
+  signal?: AbortSignal;
+}
+
+export interface KeyRotationOptions {
+  controlURL: string;
+  enrollmentPolicyRef: string;
+  provider: string;
+  oldKeyId: string;
+  oldPrivateKey: KeyObject;
+  newPrivateKey: KeyObject;
+  proofIdentitySHA256: string;
   proofProvider: EnrollmentProofProvider;
   waitForActivation?: boolean;
   noWaitForActivation?: boolean;
@@ -143,6 +175,47 @@ export class EnrollmentClient {
     } finally { clearTimeout(timer); }
   }
 
+  // Rotate never falls back to enroll. A provider proof alone is not an
+  // authorization to introduce a new public key when the predecessor is lost.
+  async rotate(input: KeyRotationOptions): Promise<EnrollmentResult> {
+    const base = enrollmentBaseURL(input.controlURL);
+    if (!exact(input.enrollmentPolicyRef) || !exact(input.oldKeyId) || !validRotationSHA256(input.proofIdentitySHA256)) throw new EnrollmentError("invalid_rotation_request");
+    for (const key of [input.oldPrivateKey, input.newPrivateKey]) if (key.type !== "private" || key.asymmetricKeyType !== "ed25519") throw new EnrollmentError("invalid_rotation_key_or_proof_provider");
+    const provider = input.provider.trim().toLowerCase();
+    if (expectedProofEncoding(provider) === "" && provider !== "azure_instance_identity") throw new EnrollmentError("unsupported_enrollment_provider");
+    const timeoutMs = input.timeoutMs ?? 300_000;
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new EnrollmentError("invalid_enrollment_timeout");
+    const pollIntervalMs = input.pollIntervalMs ?? 2_000;
+    if (!Number.isFinite(pollIntervalMs) || pollIntervalMs <= 0) throw new EnrollmentError("invalid_enrollment_poll_interval");
+    const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), timeoutMs); const signal = combineSignals(input.signal, controller.signal);
+    const newPublicKey = rawEd25519PublicKey(input.newPrivateKey);
+    try {
+      const challengeBody: Record<string, unknown> = { enrollment_policy_ref: input.enrollmentPolicyRef, public_key_b64url: newPublicKey.toString("base64url"), old_key_id: input.oldKeyId };
+      if (input.clientMetadata !== undefined) challengeBody.client_metadata = input.clientMetadata;
+      const challenge = await this.json<EnrollmentKeyRotationChallenge>(base, EnrollmentRotationChallengePath, { method: "POST", body: JSON.stringify(challengeBody), signal });
+      validateRotationChallenge(challenge, input.enrollmentPolicyRef, input.oldKeyId, provider);
+      const proof = await input.proofProvider(challenge);
+      if (proof.encoding !== challenge.required_proof_encoding || proof.value === undefined || proof.value === null) throw new EnrollmentError("enrollment_required_proof_encoding_mismatch");
+      const proofDigest = rotationProofDigest(proof);
+      validateRotationTime(challenge.issued_at); validateRotationTime(challenge.expires_at);
+		const oldSignature = sign(null, enrollmentKeyRotationTranscript(challenge, newPublicKey.toString("base64url"), challenge.issued_at, challenge.expires_at, proofDigest, input.proofIdentitySHA256), input.oldPrivateKey).toString("base64url");
+      const pop = sign(null, enrollmentPoPTranscript(challenge.challenge_id, challenge.nonce, input.enrollmentPolicyRef, newPublicKey), input.newPrivateKey).toString("base64url");
+      const payload = JSON.stringify({ challenge_id: challenge.challenge_id, nonce: challenge.nonce, proof: proof.value, proof_encoding: proof.encoding, pop_signature_b64url: pop, old_key_id: input.oldKeyId, old_key_signature_b64url: oldSignature, proof_identity_sha256: input.proofIdentitySHA256 });
+      const attempts = input.submitAttempts ?? 2;
+      if (!Number.isInteger(attempts) || attempts < 1 || attempts > 5) throw new EnrollmentError("invalid_enrollment_submit_attempts");
+      let status: EnrollmentStatus | undefined;
+      for (let attempt = 0; attempt < attempts; attempt++) {
+        try { status = await this.json<EnrollmentStatus>(base, EnrollmentRotationSubmissionPath, { method: "POST", body: payload, signal }); break; }
+        catch (error) { if (!retryable(error) || attempt + 1 === attempts) throw error; await delay((attempt + 1) * 100, signal); }
+      }
+      if (status === undefined) throw new EnrollmentError("control_unavailable");
+      status = normalizeStatus(status); const requestId = first(status.request_id, status.id); if (requestId === "") throw new EnrollmentError("malformed_enrollment_submission");
+      const shouldWait = input.waitForActivation === true || input.noWaitForActivation !== true;
+      if (shouldWait && !terminal(status)) status = await this.poll(base, requestId, challenge.poll_capability, pollIntervalMs, signal);
+      const result = resultFromStatus(requestId, status, newPublicKey); if (failed(result)) throw new EnrollmentError(result.status); return result;
+    } catch (error) { if (controller.signal.aborted) throw new EnrollmentError("enrollment_timeout"); throw error; } finally { clearTimeout(timer); }
+  }
+
   private async poll(base: URL, requestId: string, capability: string, intervalMs: number, signal: AbortSignal): Promise<EnrollmentStatus> {
     let attempt = 0;
     for (;;) {
@@ -181,6 +254,14 @@ export function jwtEnrollmentProof(token: string): EnrollmentProof { return { en
 export function awsIIDEnrollmentProof(document: Uint8Array, signature: Uint8Array): EnrollmentProof { return { encoding: "aws_iid_base64", value: { document_b64: Buffer.from(document).toString("base64"), signature_b64: Buffer.from(signature).toString("base64") } }; }
 export function azureIMDSEnrollmentProof(pkcs7: Uint8Array, computeMetadata: Record<string, unknown>): EnrollmentProof { return { encoding: "azure_imds_attested_document_base64", value: { pkcs7_b64: Buffer.from(pkcs7).toString("base64"), compute_metadata: computeMetadata } }; }
 export function enrollmentPoPTranscript(challengeId: string, nonce: string, policyRef: string, publicKey: Uint8Array): Buffer { return Buffer.from(`${EnrollmentPoPDomain}\n${challengeId}\n${nonce}\n${policyRef}\n${Buffer.from(publicKey).toString("base64url")}\n`); }
+export function enrollmentKeyRotationTranscript(challenge: EnrollmentKeyRotationChallenge, newPublicKeyB64URL: string, issuedAt: string, expiresAt: string, proofDigestSHA256: string, proofIdentitySHA256: string): Buffer {
+  return Buffer.from([
+    EnrollmentKeyRotationTranscriptVersion, "POST", EnrollmentRotationSubmissionPath, challenge.challenge_id, challenge.nonce,
+    challenge.enrollment_policy_ref, challenge.source_revision_id, challenge.client_id, challenge.auth_fleet_id, challenge.auth_site_id,
+    challenge.target_distribution_target_id, challenge.old_key_id, challenge.old_key_fingerprint_sha256, newPublicKeyB64URL,
+    publicKeyFingerprint(newPublicKeyB64URL), issuedAt, expiresAt, proofIdentitySHA256, proofDigestSHA256, ""
+  ].join("\n"));
+}
 
 function validateChallenge(challenge: EnrollmentChallenge, policy: string, provider: string): void {
   for (const value of [challenge.challenge_id, challenge.nonce, challenge.enrollment_policy_ref, challenge.source_kind, challenge.source_revision_id, challenge.required_proof_encoding, challenge.poll_capability]) if (!exact(value)) throw new EnrollmentError("malformed_enrollment_challenge");
@@ -191,6 +272,24 @@ function validateChallenge(challenge: EnrollmentChallenge, policy: string, provi
     else throw new EnrollmentError("unsupported_azure_proof_mode");
   } else if ((challenge.proof_mode ?? "") !== "" || challenge.required_proof_encoding !== expectedProofEncoding(provider)) throw new EnrollmentError("enrollment_required_proof_encoding_mismatch");
 }
+function validateRotationChallenge(challenge: EnrollmentKeyRotationChallenge, policy: string, oldKeyId: string, provider: string): void {
+  validateChallenge(challenge, policy, provider);
+  if (challenge.transcript_version !== EnrollmentKeyRotationTranscriptVersion || challenge.old_key_id !== oldKeyId || !validRotationSHA256(challenge.old_key_fingerprint_sha256) || !exact(challenge.target_distribution_target_id) || !exact(challenge.client_id) || !exact(challenge.auth_fleet_id) || !exact(challenge.auth_site_id) || !exact(challenge.issued_at)) throw new EnrollmentError("malformed_rotation_challenge");
+}
+function validRotationSHA256(value: string): boolean { return /^sha256:[0-9a-f]{64}$/.test(value); }
+function publicKeyFingerprint(value: string): string { const decoded = Buffer.from(value, "base64url"); return decoded.byteLength === 32 ? `sha256:${createHash("sha256").update(decoded).digest("hex")}` : ""; }
+function validateRotationTime(value: string): void { if (!exact(value) || Number.isNaN(new Date(value).valueOf())) throw new EnrollmentError("malformed_rotation_challenge"); }
+function rotationProofDigest(proof: EnrollmentProof): string {
+  if (proof.encoding === "jwt_compact" && typeof proof.value === "string" && proof.value !== "") return `sha256:${createHash("sha256").update(proof.value).digest("hex")}`;
+  if (proof.encoding === "aws_iid_base64" && typeof proof.value === "object" && proof.value !== null) {
+    const p = proof.value as Record<string, unknown>; if (typeof p.document_b64 !== "string" || typeof p.signature_b64 !== "string") throw new EnrollmentError("invalid_rotation_proof");
+    const document = Buffer.from(p.document_b64, "base64"); const signature = Buffer.from(p.signature_b64, "base64"); if (document.length===0 || signature.length===0) throw new EnrollmentError("invalid_rotation_proof");
+    const encoded = Buffer.concat([lengthPrefixed(document), lengthPrefixed(signature)]); return `sha256:${createHash("sha256").update(encoded).digest("hex")}`;
+  }
+  if (proof.encoding === "azure_imds_attested_document_base64" && typeof proof.value === "object" && proof.value !== null) { const p=proof.value as Record<string,unknown>; if(typeof p.pkcs7_b64!=="string") throw new EnrollmentError("invalid_rotation_proof"); const pkcs7=Buffer.from(p.pkcs7_b64,"base64"); if(pkcs7.length===0) throw new EnrollmentError("invalid_rotation_proof"); return `sha256:${createHash("sha256").update(pkcs7).digest("hex")}`; }
+  throw new EnrollmentError("invalid_rotation_proof");
+}
+function lengthPrefixed(value: Buffer): Buffer { const length=Buffer.allocUnsafe(4); length.writeUInt32BE(value.length); return Buffer.concat([length,value]); }
 
 function expectedProofEncoding(provider: string): string {
   if (["oidc_jwks", "ci_oidc", "spiffe", "kubernetes_service_account_oidc", "gcp_instance_identity"].includes(provider)) return "jwt_compact";
