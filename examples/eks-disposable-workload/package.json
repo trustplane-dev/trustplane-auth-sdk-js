@@ -1,0 +1,11 @@
+{
+  "name": "trustplane-auth-sdk-eks-disposable-workload",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20.11"
+  },
+  "dependencies": {
+    "@trustplane/auth-sdk": "0.2.3"
+  }
+}
