@@ -95,9 +95,8 @@ interface RawResolution {
 }
 
 /**
- * Resolves the caller's own active profiles with an Ed25519 proof of
- * possession. It sends no Control/operator credential and never exposes the
- * local private key.
+ * Resolves the caller's own active profiles with an Ed25519 proof. It sends no
+ * Control/operator credential and never exposes the local private key.
  */
 export class WorkloadProfileClient {
   private readonly fetcher: typeof globalThis.fetch;

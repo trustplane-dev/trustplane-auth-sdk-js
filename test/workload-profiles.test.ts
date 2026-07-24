@@ -32,7 +32,7 @@ interface GoldenFixture {
   signature_b64url: string;
 }
 
-test("workload-profile PoP transcript matches the cross-language golden fixture", async () => {
+test("workload-profile PoP transcript matches the shared golden fixture", async () => {
   const fixture = await fixtureJSON<GoldenFixture>();
   const transcript = workloadProfilePoPTranscript({
     transcript_version: "trustplane-workload-profile-resolution-pop-v1",
@@ -142,7 +142,7 @@ test("WorkloadProfileClient requires a fresh resolution before selecting stale p
   assert.throws(() => client.selectProfile(result, "GET", "/api/customers"), /workload_profile_refresh_required/);
 });
 
-test("WorkloadProfileClient rejects cross-key, policy, expiry, and private-field response drift", async () => {
+test("WorkloadProfileClient rejects different-key, policy, expiry, and private-field response drift", async () => {
   const mutations: Array<[string, (value: Record<string, unknown>) => void]> = [
     ["other policy", (value) => { value.policy_fingerprint_sha256 = "sha256:" + "a".repeat(64); }],
     ["other key", (value) => { value.key_id = "other-key"; }],
