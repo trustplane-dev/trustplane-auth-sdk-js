@@ -59,22 +59,47 @@ export {
 
 export {
   EnrollmentChallengePath,
+  EnrollmentKeyRotationTranscriptVersion,
   EnrollmentClient,
   EnrollmentError,
   EnrollmentPoPDomain,
   EnrollmentStatusPath,
   EnrollmentSubmissionPath,
+  EnrollmentRotationChallengePath,
+  EnrollmentRotationSubmissionPath,
   awsIIDEnrollmentProof,
   azureIMDSEnrollmentProof,
   enrollmentPoPTranscript,
+  enrollmentKeyRotationTranscript,
   jwtEnrollmentProof,
   type EnrollmentChallenge,
+  type EnrollmentKeyRotationChallenge,
   type EnrollmentClientOptions,
   type EnrollmentOptions,
+  type KeyRotationOptions,
+  type RotationResume,
   type EnrollmentProof,
   type EnrollmentProofProvider,
   type EnrollmentResult
 } from "./enrollment.js";
+
+export {
+  WorkloadProfileChallengePath,
+  WorkloadProfileClient,
+  WorkloadProfileError,
+  WorkloadProfilePoPDomain,
+  WorkloadProfileResolvePath,
+  WorkloadProfileTranscriptVersion,
+  selectWorkloadProfile,
+  workloadProfilePoPTranscript,
+  workloadProfilePolicyFingerprint,
+  workloadProfileSigningProfile,
+  type WorkloadProfileChallenge,
+  type WorkloadProfileClientOptions,
+  type WorkloadProfileResolution,
+  type WorkloadProfileResolveOptions,
+  type WorkloadSigningProfile
+} from "./workload-profiles.js";
 
 export {
   BrokerClient,
