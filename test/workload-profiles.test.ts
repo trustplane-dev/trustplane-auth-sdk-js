@@ -81,6 +81,7 @@ test("WorkloadProfileClient creates a challenge, signs it, resolves profiles, an
   assert.equal(selected.profileId, "wpr:customers:get");
   const legacy = workloadProfileSigningProfile(selected);
   assert.equal(legacy.requestBaseURL, "https://auth.example.test");
+  assert.equal(legacy.keyId, `signing-${keyId}`);
   assert.equal(legacy.routeId, "customers.get");
 });
 
@@ -119,6 +120,7 @@ test("WorkloadProfileClient re-resolves at the earliest Control refresh boundary
         state: "active",
         policy_fingerprint_sha256: workloadProfilePolicyFingerprint(policyRef),
         key_id: keyId,
+        signing_kid: `signing-${keyId}`,
         key_expires_at_unix: currentUnix + 100,
         refresh_at_unix: currentUnix + 10,
         profiles: [wireProfile(profile)]
@@ -181,6 +183,7 @@ function activeResolution(): Record<string, unknown> {
     state: "active",
     policy_fingerprint_sha256: workloadProfilePolicyFingerprint(policyRef),
     key_id: keyId,
+    signing_kid: `signing-${keyId}`,
     key_expires_at_unix: nowUnix + 3_600,
     refresh_at_unix: nowUnix + 300,
     profiles: profilesForResolution().map(wireProfile)
@@ -204,6 +207,7 @@ function profileForTime(profileId: string, method: string, issuedAtUnix: number,
     profileVersion: "workload-signing-profile-v1" as const,
     authBaseURL: "https://auth.example.test",
     keyId,
+    kid: `signing-${keyId}`,
     subject: "workload:customers",
     issuer: "https://issuer.example.test",
     trustDomain: "example.test",
@@ -224,6 +228,7 @@ function wireProfile(value: ReturnType<typeof profile>) {
     profile_version: value.profileVersion,
     auth_base_url: value.authBaseURL,
     key_id: value.keyId,
+    kid: value.kid,
     subject: value.subject,
     issuer: value.issuer,
     trust_domain: value.trustDomain,
@@ -244,6 +249,7 @@ function lifecycleFetcher(state: "pending" | "inactive_key" | "unavailable", mut
     state,
     policy_fingerprint_sha256: workloadProfilePolicyFingerprint(policyRef),
     key_id: keyId,
+    signing_kid: `signing-${keyId}`,
     key_expires_at_unix: state === "inactive_key" ? nowUnix - 1 : nowUnix + 3_600,
     refresh_at_unix: nowUnix + 300,
     profiles: [],

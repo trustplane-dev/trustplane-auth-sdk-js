@@ -27,7 +27,10 @@ export interface WorkloadSigningProfile {
   profileId: string;
   profileVersion: "workload-signing-profile-v1";
   authBaseURL: string;
+  /** Enrolled client-key record ID; use only for lifecycle binding. */
   keyId: string;
+  /** Exact Control-issued JWT signing KID. */
+  kid: string;
   subject: string;
   issuer: string;
   trustDomain: string;
@@ -45,6 +48,7 @@ export interface WorkloadProfileResolution {
   state: "active" | "pending" | "inactive_key" | "unavailable";
   policyFingerprintSHA256: string;
   keyId: string;
+  signingKid: string;
   keyExpiresAtUnix: number;
   refreshAtUnix: number;
   profiles: WorkloadSigningProfile[];
@@ -268,17 +272,18 @@ function validateResolution(value: unknown, policyRef: string, keyId: string, no
   if (!isObject(value)) throw new WorkloadProfileError("control_response_invalid");
   const state = stringField(value, "state") as WorkloadProfileResolution["state"];
   const allowed = state === "pending"
-    ? ["state", "policy_fingerprint_sha256", "key_id", "key_expires_at_unix", "refresh_at_unix", "profiles", "retry_after_seconds"]
-    : ["state", "policy_fingerprint_sha256", "key_id", "key_expires_at_unix", "refresh_at_unix", "profiles"];
+    ? ["state", "policy_fingerprint_sha256", "key_id", "signing_kid", "key_expires_at_unix", "refresh_at_unix", "profiles", "retry_after_seconds"]
+    : ["state", "policy_fingerprint_sha256", "key_id", "signing_kid", "key_expires_at_unix", "refresh_at_unix", "profiles"];
   if (!states.has(state) || !hasOnly(value, allowed)) throw new WorkloadProfileError("control_response_invalid");
   const policyFingerprintSHA256 = stringField(value, "policy_fingerprint_sha256");
   const responseKeyID = stringField(value, "key_id");
+  const signingKid = stringField(value, "signing_kid");
   const keyExpiresAtUnix = unixField(value, "key_expires_at_unix");
   const refreshAtUnix = unixField(value, "refresh_at_unix");
   if (policyFingerprintSHA256 !== policyFingerprint(policyRef) || responseKeyID !== keyId || !isSHA256Fingerprint(policyFingerprintSHA256)) throw new WorkloadProfileError("control_response_invalid");
   if (!Array.isArray(value.profiles) || value.profiles.length > maxProfiles) throw new WorkloadProfileError("control_response_invalid");
   if (state !== "active" && value.profiles.length !== 0) throw new WorkloadProfileError("control_response_invalid");
-  const profiles = value.profiles.map((profile) => validateProfile(profile, responseKeyID, nowUnix, refreshAtUnix));
+  const profiles = value.profiles.map((profile) => validateProfile(profile, responseKeyID, signingKid, nowUnix, refreshAtUnix));
   if (!deterministicallyOrdered(profiles)) throw new WorkloadProfileError("control_response_invalid");
   let retryAfterMs = 0;
   if (state === "pending") {
@@ -292,17 +297,18 @@ function validateResolution(value: unknown, policyRef: string, keyId: string, no
   if (state === "active") {
     if (profiles.length === 0) throw new WorkloadProfileError("control_response_invalid");
   }
-  return { state, policyFingerprintSHA256, keyId: responseKeyID, keyExpiresAtUnix, refreshAtUnix, profiles, retryAfterMs };
+  return { state, policyFingerprintSHA256, keyId: responseKeyID, signingKid, keyExpiresAtUnix, refreshAtUnix, profiles, retryAfterMs };
 }
 
-function validateProfile(value: unknown, keyID: string, nowUnix: number, resolutionRefreshAtUnix: number): WorkloadSigningProfile {
-  const fields = ["profile_id", "profile_version", "auth_base_url", "key_id", "subject", "issuer", "trust_domain", "audience", "canonical_route_id", "method", "route_match_type", "route_path", "acknowledged_target_configuration_version", "expires_at_unix", "refresh_at_unix"];
+function validateProfile(value: unknown, keyID: string, signingKid: string, nowUnix: number, resolutionRefreshAtUnix: number): WorkloadSigningProfile {
+  const fields = ["profile_id", "profile_version", "auth_base_url", "key_id", "kid", "subject", "issuer", "trust_domain", "audience", "canonical_route_id", "method", "route_match_type", "route_path", "acknowledged_target_configuration_version", "expires_at_unix", "refresh_at_unix"];
   if (!isObject(value) || !hasOnly(value, fields)) throw new WorkloadProfileError("control_response_invalid");
   const profile: WorkloadSigningProfile = {
     profileId: stringField(value, "profile_id"),
     profileVersion: stringField(value, "profile_version") as WorkloadSigningProfile["profileVersion"],
     authBaseURL: stringField(value, "auth_base_url"),
     keyId: stringField(value, "key_id"),
+    kid: stringField(value, "kid"),
     subject: stringField(value, "subject"),
     issuer: stringField(value, "issuer"),
     trustDomain: stringField(value, "trust_domain"),
@@ -315,7 +321,7 @@ function validateProfile(value: unknown, keyID: string, nowUnix: number, resolut
     expiresAtUnix: unixField(value, "expires_at_unix"),
     refreshAtUnix: unixField(value, "refresh_at_unix")
   };
-  if (![profile.profileId, profile.authBaseURL, profile.keyId, profile.subject, profile.issuer, profile.trustDomain, profile.audience, profile.canonicalRouteId, profile.method, profile.routePath].every(isExactText) || profile.profileVersion !== "workload-signing-profile-v1" || profile.keyId !== keyID || !methods.has(profile.method) || !["Exact", "PathPrefix"].includes(profile.routeMatchType) || profile.acknowledgedTargetConfigurationVersion === 0 || profile.expiresAtUnix <= nowUnix || profile.refreshAtUnix <= nowUnix || profile.refreshAtUnix > profile.expiresAtUnix || profile.refreshAtUnix > resolutionRefreshAtUnix) throw new WorkloadProfileError("control_response_invalid");
+  if (![profile.profileId, profile.authBaseURL, profile.keyId, profile.kid, profile.subject, profile.issuer, profile.trustDomain, profile.audience, profile.canonicalRouteId, profile.method, profile.routePath].every(isExactText) || profile.profileVersion !== "workload-signing-profile-v1" || profile.keyId !== keyID || profile.kid !== signingKid || !methods.has(profile.method) || !["Exact", "PathPrefix"].includes(profile.routeMatchType) || profile.acknowledgedTargetConfigurationVersion === 0 || profile.expiresAtUnix <= nowUnix || profile.refreshAtUnix <= nowUnix || profile.refreshAtUnix > profile.expiresAtUnix || profile.refreshAtUnix > resolutionRefreshAtUnix) throw new WorkloadProfileError("control_response_invalid");
   validatePublicAuthBaseURL(profile.authBaseURL);
   validateProfileRoute(profile.routePath, profile.routeMatchType);
   return profile;
@@ -325,14 +331,14 @@ function asSigningProfile(profile: WorkloadSigningProfile): SigningProfile {
   const control: ControlSigningProfile = {
     state: "active", reason: "active", key_origin: "trust_anchor_derived",
     request_base_url: profile.authBaseURL, environment_id: "", client_id: "", client_key_id: profile.keyId,
-    kid: profile.keyId, subject: profile.subject, trust_domain: profile.trustDomain, issuer: profile.issuer,
+    kid: profile.kid, subject: profile.subject, trust_domain: profile.trustDomain, issuer: profile.issuer,
     route_grant_id: profile.profileId, canonical_route_id: profile.canonicalRouteId, route_id: profile.canonicalRouteId,
     route_match_type: profile.routeMatchType, route_path: profile.routePath, method: profile.method,
     audience: profile.audience, target_configuration_version: profile.acknowledgedTargetConfigurationVersion
   };
   return {
     state: "active", reason: "active", keyOrigin: "trust_anchor_derived", requestBaseURL: profile.authBaseURL,
-    keyId: profile.keyId, subject: profile.subject, trustDomain: profile.trustDomain, issuer: profile.issuer,
+    keyId: profile.kid, subject: profile.subject, trustDomain: profile.trustDomain, issuer: profile.issuer,
     routeId: profile.canonicalRouteId, canonicalRouteId: profile.canonicalRouteId,
     routeMatchType: profile.routeMatchType, routePath: profile.routePath, method: profile.method,
     audience: profile.audience, control
