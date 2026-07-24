@@ -54,6 +54,37 @@ The SDK validates Control's immutable source revision, Azure proof mode when app
 
 Provider credential acquisition stays in the application callback so it can use the host's projected token, CI, SPIFFE, or cloud metadata client. The SDK owns the complete Control protocol. Once a submission is accepted, a polling deadline returns a safe `pending` result with the request ID instead of resubmitting the proof.
 
+## Workload profile resolution
+
+An enrolled workload resolves its own signing profiles by proving it holds the enrolled key; this normal path has no Control Read Token and does not need a manually supplied profile.
+
+```ts
+import {
+  ProtectedClient,
+  WorkloadProfileClient,
+  workloadProfileSigningProfile
+} from "@trustplane/auth-sdk";
+
+const resolver = new WorkloadProfileClient();
+const resolved = await resolver.resolve({
+  controlURL: "https://control.example",
+  enrollmentPolicyRef: "enrpol_...",
+  keyId: enrolledKeyId,
+  privateKey
+});
+
+if (resolved.state === "active") {
+  const profile = resolver.selectProfile(resolved, "GET", "/api/customers");
+  const client = new ProtectedClient({
+    profile: workloadProfileSigningProfile(profile),
+    privateKey
+  });
+  await client.request("GET", "/api/customers");
+}
+```
+
+`pending` includes a bounded `retryAfterMs` and must be retried without re-enrollment. `inactive_key` is the only lifecycle result that permits enrolling once for a replacement key; `unavailable`, route mismatch, ambiguous selection, invalid proof, replay, and transient Control failures must not trigger an enrollment loop. Active results are cached only until the earliest key expiry, profile expiry, or Control refresh boundary.
+
 ## Broker mode
 
 `buildBrokerRequest`, `BrokerClient.issue`, and `brokerHeaders` provide the caller side of broker IPC v1 over a Unix socket. This package does not include the broker runtime.
