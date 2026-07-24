@@ -77,6 +77,24 @@ export {
 } from "./enrollment.js";
 
 export {
+  WorkloadProfileChallengePath,
+  WorkloadProfileClient,
+  WorkloadProfileError,
+  WorkloadProfilePoPDomain,
+  WorkloadProfileResolvePath,
+  WorkloadProfileTranscriptVersion,
+  selectWorkloadProfile,
+  workloadProfilePoPTranscript,
+  workloadProfilePolicyFingerprint,
+  workloadProfileSigningProfile,
+  type WorkloadProfileChallenge,
+  type WorkloadProfileClientOptions,
+  type WorkloadProfileResolution,
+  type WorkloadProfileResolveOptions,
+  type WorkloadSigningProfile
+} from "./workload-profiles.js";
+
+export {
   BrokerClient,
   BrokerIPCV1Kind,
   BrokerIPCV1Version,
