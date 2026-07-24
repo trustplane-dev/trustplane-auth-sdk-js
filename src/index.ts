@@ -77,6 +77,7 @@ export {
   type EnrollmentClientOptions,
   type EnrollmentOptions,
   type KeyRotationOptions,
+  type RotationResume,
   type EnrollmentProof,
   type EnrollmentProofProvider,
   type EnrollmentResult

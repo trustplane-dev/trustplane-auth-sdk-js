@@ -62,7 +62,6 @@ export interface KeyRotationOptions {
   oldKeyId: string;
   oldPrivateKey: KeyObject;
   newPrivateKey: KeyObject;
-  proofIdentitySHA256: string;
   proofProvider: EnrollmentProofProvider;
   waitForActivation?: boolean;
   noWaitForActivation?: boolean;
@@ -71,6 +70,16 @@ export interface KeyRotationOptions {
   submitAttempts?: number;
   clientMetadata?: Record<string, unknown>;
   signal?: AbortSignal;
+  /** Receives sensitive resume material after submission and before polling. Persist it only in protected state. */
+  onRotationSubmitted?: (resume: RotationResume) => void | Promise<void>;
+}
+
+/** Sensitive resume material. Do not log, serialize into item output, or expose to browser code. */
+export interface RotationResume {
+  version: 1;
+  requestId: string;
+  pollCapability: string;
+  expiresAt: string;
 }
 
 export interface EnrollmentResult {
@@ -78,6 +87,7 @@ export interface EnrollmentResult {
   status: string;
   decisionStatus: string;
   runtimeActivationStatus: string;
+  activationStatus: string;
   keyId: string;
   keyFingerprint: string;
   expiresAt: string;
@@ -166,7 +176,7 @@ export class EnrollmentClient {
           status = normalizeStatus({ request_id: requestId, status: "pending", runtime_activation_status: "pending" });
         }
       }
-      const result = resultFromStatus(requestId, status, publicKey);
+      const result = resultFromStatus(requestId, status);
       if (failed(result)) throw new EnrollmentError(result.status);
       return result;
     } catch (error) {
@@ -179,7 +189,7 @@ export class EnrollmentClient {
   // authorization to introduce a new public key when the predecessor is lost.
   async rotate(input: KeyRotationOptions): Promise<EnrollmentResult> {
     const base = enrollmentBaseURL(input.controlURL);
-    if (!exact(input.enrollmentPolicyRef) || !exact(input.oldKeyId) || !validRotationSHA256(input.proofIdentitySHA256)) throw new EnrollmentError("invalid_rotation_request");
+    if (!exact(input.enrollmentPolicyRef) || !exact(input.oldKeyId)) throw new EnrollmentError("invalid_rotation_request");
     for (const key of [input.oldPrivateKey, input.newPrivateKey]) if (key.type !== "private" || key.asymmetricKeyType !== "ed25519") throw new EnrollmentError("invalid_rotation_key_or_proof_provider");
     const provider = input.provider.trim().toLowerCase();
     if (expectedProofEncoding(provider) === "" && provider !== "azure_instance_identity") throw new EnrollmentError("unsupported_enrollment_provider");
@@ -192,15 +202,16 @@ export class EnrollmentClient {
     try {
       const challengeBody: Record<string, unknown> = { enrollment_policy_ref: input.enrollmentPolicyRef, public_key_b64url: newPublicKey.toString("base64url"), old_key_id: input.oldKeyId };
       if (input.clientMetadata !== undefined) challengeBody.client_metadata = input.clientMetadata;
-      const challenge = await this.json<EnrollmentKeyRotationChallenge>(base, EnrollmentRotationChallengePath, { method: "POST", body: JSON.stringify(challengeBody), signal });
-      validateRotationChallenge(challenge, input.enrollmentPolicyRef, input.oldKeyId, provider);
+		const challenge = await this.json<EnrollmentKeyRotationChallenge>(base, EnrollmentRotationChallengePath, { method: "POST", body: JSON.stringify(challengeBody), signal });
+		validateRotationChallenge(challenge, input.enrollmentPolicyRef, input.oldKeyId, provider);
+		if (publicKeyFingerprint(rawEd25519PublicKey(input.oldPrivateKey).toString("base64url")) !== challenge.old_key_fingerprint_sha256) throw new EnrollmentError("rotation_old_key_fingerprint_mismatch");
       const proof = await input.proofProvider(challenge);
       if (proof.encoding !== challenge.required_proof_encoding || proof.value === undefined || proof.value === null) throw new EnrollmentError("enrollment_required_proof_encoding_mismatch");
       const proofDigest = rotationProofDigest(proof);
       validateRotationTime(challenge.issued_at); validateRotationTime(challenge.expires_at);
-		const oldSignature = sign(null, enrollmentKeyRotationTranscript(challenge, newPublicKey.toString("base64url"), challenge.issued_at, challenge.expires_at, proofDigest, input.proofIdentitySHA256), input.oldPrivateKey).toString("base64url");
+		const oldSignature = sign(null, enrollmentKeyRotationTranscript(challenge, newPublicKey.toString("base64url"), challenge.issued_at, challenge.expires_at, proofDigest), input.oldPrivateKey).toString("base64url");
       const pop = sign(null, enrollmentPoPTranscript(challenge.challenge_id, challenge.nonce, input.enrollmentPolicyRef, newPublicKey), input.newPrivateKey).toString("base64url");
-      const payload = JSON.stringify({ challenge_id: challenge.challenge_id, nonce: challenge.nonce, proof: proof.value, proof_encoding: proof.encoding, pop_signature_b64url: pop, old_key_id: input.oldKeyId, old_key_signature_b64url: oldSignature, proof_identity_sha256: input.proofIdentitySHA256 });
+      const payload = JSON.stringify({ challenge_id: challenge.challenge_id, nonce: challenge.nonce, proof: proof.value, proof_encoding: proof.encoding, pop_signature_b64url: pop, old_key_id: input.oldKeyId, old_key_signature_b64url: oldSignature });
       const attempts = input.submitAttempts ?? 2;
       if (!Number.isInteger(attempts) || attempts < 1 || attempts > 5) throw new EnrollmentError("invalid_enrollment_submit_attempts");
       let status: EnrollmentStatus | undefined;
@@ -210,10 +221,20 @@ export class EnrollmentClient {
       }
       if (status === undefined) throw new EnrollmentError("control_unavailable");
       status = normalizeStatus(status); const requestId = first(status.request_id, status.id); if (requestId === "") throw new EnrollmentError("malformed_enrollment_submission");
+      await input.onRotationSubmitted?.({ version: 1, requestId, pollCapability: challenge.poll_capability, expiresAt: challenge.expires_at });
       const shouldWait = input.waitForActivation === true || input.noWaitForActivation !== true;
       if (shouldWait && !terminal(status)) status = await this.poll(base, requestId, challenge.poll_capability, pollIntervalMs, signal);
-      const result = resultFromStatus(requestId, status, newPublicKey); if (failed(result)) throw new EnrollmentError(result.status); return result;
+      const result = resultFromStatus(requestId, status); if (result.status === "active" && (result.keyId === "" || result.keyFingerprint !== publicKeyFingerprint(newPublicKey.toString("base64url")) || status.runtime_activation_status !== "active" || status.activation_status !== "active")) throw new EnrollmentError("rotation_response_key_fingerprint_mismatch"); if (failed(result)) throw new EnrollmentError(result.status); return result;
     } catch (error) { if (controller.signal.aborted) throw new EnrollmentError("enrollment_timeout"); throw error; } finally { clearTimeout(timer); }
+  }
+
+  /** Poll a previously submitted rotation before requesting any new challenge. */
+  async rotationStatus(controlURL: string, resume: RotationResume, signal?: AbortSignal): Promise<EnrollmentResult> {
+    if (resume.version !== 1 || !exact(resume.requestId) || !exact(resume.pollCapability)) throw new EnrollmentError("rotation_resume_invalid");
+    const base = enrollmentBaseURL(controlURL);
+    const status = normalizeStatus(await this.json<EnrollmentStatus>(base, `${EnrollmentStatusPath}${encodeURIComponent(resume.requestId)}`, { method: "GET", headers: { Authorization: `Bearer ${resume.pollCapability}` }, ...(signal === undefined ? {} : { signal }) }));
+    if (status.request_id !== resume.requestId) throw new EnrollmentError("rotation_response_request_mismatch");
+    return resultFromStatus(resume.requestId, status);
   }
 
   private async poll(base: URL, requestId: string, capability: string, intervalMs: number, signal: AbortSignal): Promise<EnrollmentStatus> {
@@ -254,12 +275,12 @@ export function jwtEnrollmentProof(token: string): EnrollmentProof { return { en
 export function awsIIDEnrollmentProof(document: Uint8Array, signature: Uint8Array): EnrollmentProof { return { encoding: "aws_iid_base64", value: { document_b64: Buffer.from(document).toString("base64"), signature_b64: Buffer.from(signature).toString("base64") } }; }
 export function azureIMDSEnrollmentProof(pkcs7: Uint8Array, computeMetadata: Record<string, unknown>): EnrollmentProof { return { encoding: "azure_imds_attested_document_base64", value: { pkcs7_b64: Buffer.from(pkcs7).toString("base64"), compute_metadata: computeMetadata } }; }
 export function enrollmentPoPTranscript(challengeId: string, nonce: string, policyRef: string, publicKey: Uint8Array): Buffer { return Buffer.from(`${EnrollmentPoPDomain}\n${challengeId}\n${nonce}\n${policyRef}\n${Buffer.from(publicKey).toString("base64url")}\n`); }
-export function enrollmentKeyRotationTranscript(challenge: EnrollmentKeyRotationChallenge, newPublicKeyB64URL: string, issuedAt: string, expiresAt: string, proofDigestSHA256: string, proofIdentitySHA256: string): Buffer {
+export function enrollmentKeyRotationTranscript(challenge: EnrollmentKeyRotationChallenge, newPublicKeyB64URL: string, issuedAt: string, expiresAt: string, proofDigestSHA256: string): Buffer {
   return Buffer.from([
     EnrollmentKeyRotationTranscriptVersion, "POST", EnrollmentRotationSubmissionPath, challenge.challenge_id, challenge.nonce,
     challenge.enrollment_policy_ref, challenge.source_revision_id, challenge.client_id, challenge.auth_fleet_id, challenge.auth_site_id,
     challenge.target_distribution_target_id, challenge.old_key_id, challenge.old_key_fingerprint_sha256, newPublicKeyB64URL,
-    publicKeyFingerprint(newPublicKeyB64URL), issuedAt, expiresAt, proofIdentitySHA256, proofDigestSHA256, ""
+    publicKeyFingerprint(newPublicKeyB64URL), issuedAt, expiresAt, proofDigestSHA256, ""
   ].join("\n"));
 }
 
@@ -304,7 +325,7 @@ function normalizeStatus(status: EnrollmentStatus): EnrollmentStatus {
   return normalized;
 }
 function terminal(status: EnrollmentStatus): boolean { return ["active", "awaiting_manual_distribution", "failed"].includes(status.runtime_activation_status ?? "") || ["active", "awaiting_manual_distribution", "failed", "denied", "rejected", "expired", "cancelled"].includes(status.status ?? "") || status.decision_status === "rejected"; }
-function resultFromStatus(requestId: string, status: EnrollmentStatus, publicKey: Buffer): EnrollmentResult { status = normalizeStatus(status); return { requestId, status: status.status ?? "pending", decisionStatus: status.decision_status ?? "", runtimeActivationStatus: status.runtime_activation_status ?? "", keyId: status.created_key_id ?? "", keyFingerprint: status.key_fingerprint ?? `sha256:${createHash("sha256").update(publicKey).digest("hex")}`, expiresAt: status.key_expires_at ?? "", targetConfigurationVersion: status.target_configuration_version ?? 0 }; }
+function resultFromStatus(requestId: string, status: EnrollmentStatus): EnrollmentResult { status = normalizeStatus(status); return { requestId, status: status.status ?? "pending", decisionStatus: status.decision_status ?? "", runtimeActivationStatus: status.runtime_activation_status ?? "", activationStatus: status.activation_status ?? "", keyId: status.created_key_id ?? "", keyFingerprint: status.key_fingerprint ?? "", expiresAt: status.key_expires_at ?? "", targetConfigurationVersion: status.target_configuration_version ?? 0 }; }
 function failed(result: EnrollmentResult): boolean { return [result.status, result.decisionStatus, result.runtimeActivationStatus].some((value) => ["failed", "denied", "rejected", "expired", "cancelled"].includes(value)); }
 function retryable(error: unknown): boolean { return error instanceof EnrollmentError && ["control_unavailable", "control_transient_failure"].includes(error.code); }
 function enrollmentBaseURL(raw: string): URL { let parsed: URL; try { parsed = new URL(raw.trim()); } catch { throw new EnrollmentError("invalid_control_url"); } if (parsed.protocol !== "https:" || parsed.username !== "" || parsed.password !== "" || parsed.search !== "" || parsed.hash !== "") throw new EnrollmentError("invalid_control_url"); return parsed; }
